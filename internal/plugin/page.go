@@ -98,7 +98,7 @@ const maxActions = 8
 
 // PageReads are the reads a plugin's page can be granted, each in
 // magpie.permissions. None of them carries a secret.
-var PageReads = []string{"usage:summary", "usage:day", "providers:list"}
+var PageReads = []string{"usage:summary", "usage:day", "providers:list", "groups:list", "routing:live"} // [page-groups]
 
 // PanelSlots are the places in magpie's own pages a plugin's panel can
 // go: under the Agents page's list, at the end of the Usage page, on

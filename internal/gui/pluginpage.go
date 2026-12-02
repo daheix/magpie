@@ -601,9 +601,17 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 				http.Error(rw, "a page sets its options once a second at most", http.StatusTooManyRequests)
 				return
 			}
+			groupsDecl := opts["magpieGroups"] // [page-groups]
+			delete(opts, "magpieGroups")
 			if err := plugin.SetPageOptions(in.Spec, opts); err != nil {
 				fail(rw, err)
 				return
+			}
+			if groupsDecl != nil { // [page-groups]
+				if err := savePageGroups(groupsDecl); err != nil {
+					fail(rw, err)
+					return
+				}
 			}
 		}
 		for _, e := range plugin.Load().Plugins {
@@ -640,6 +648,10 @@ func pageSetAllowed(spec string, now time.Time) bool {
 // pageRead is one of plugin.PageReads.
 func pageRead(read string, params map[string]any) (any, error) {
 	switch read {
+	case "groups:list": // [page-groups]
+		return pageGroupsList(), nil
+	case "routing:live": // [page-groups]
+		return pageRouteLive(params), nil
 	case "providers:list":
 		// a name and an id each: no key, no account, no address
 		type prov struct {
@@ -717,4 +729,168 @@ func pageRead(read string, params map[string]any) (any, error) {
 func isHTML(rel string) bool {
 	ext := strings.ToLower(filepath.Ext(rel))
 	return ext == ".html" || ext == ".htm"
+}
+
+
+// ---- page plugins: routing groups read + declarative save [page-groups] ----
+
+// pageGroupsList lists the user's routing groups for a plugin's page, without
+// auto-found, hidden ones or keys/accounts.
+func pageGroupsList() []map[string]any {
+	out := []map[string]any{}
+	for _, g := range provider.Groups() {
+		if g.Auto || g.Hidden {
+			continue
+		}
+		out = append(out, map[string]any{
+			"id":      g.ID,
+			"name":    g.Name,
+			"ref":     "group/" + g.ID,
+			"routing": g.Routing,
+			"members": g.Members,
+		})
+	}
+	return out
+}
+
+// savePageGroups handles the generic `magpieGroups` key a page may put in its
+// options: an array of {id,name,members,routing}. Each is checked by
+// provider.SaveGroup (a bad member, id or routing is refused there). The key is
+// taken out of the options, so it is not stored as plugin state.
+func savePageGroups(raw any) error {
+	list, ok := raw.([]any)
+	if !ok {
+		return errors.New("magpieGroups must be an array of groups")
+	}
+	for _, it := range list {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := m["id"].(string)
+		name, _ := m["name"].(string)
+		routing, _ := m["routing"].(string)
+		members := []string{}
+		if ms, ok := m["members"].([]any); ok {
+			for _, x := range ms {
+				if s, ok := x.(string); ok && strings.TrimSpace(s) != "" {
+					members = append(members, strings.TrimSpace(s))
+				}
+			}
+		}
+		if len(members) == 0 {
+			continue
+		}
+		if routing == "" {
+			routing = provider.Ordered
+		}
+		if err := provider.SaveGroup(provider.Group{
+			ID:      strings.TrimSpace(id),
+			Name:    strings.TrimSpace(name),
+			Members: members,
+			Routing: routing,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pageRouteLive returns the most recent routing-trace record of today (optionally
+// filtered by params["group"]), with only the fields a page needs for a DAG:
+// no prompt, session or key.
+func pageRouteLive(params map[string]any) any {
+	path := filepath.Join(settings.Dir(), "routing", time.Now().Format("2006-01-02")+".jsonl")
+	f, err := os.Open(path)
+	if err != nil {
+		return map[string]any{"none": true}
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return map[string]any{"none": true}
+	}
+	size := st.Size()
+	const tail = 256 << 10
+	start := size - tail
+	if start < 0 {
+		start = 0
+	}
+	buf := make([]byte, size-start)
+	if n, _ := f.ReadAt(buf, start); n == 0 {
+		return map[string]any{"none": true}
+	}
+	want, _ := params["group"].(string)
+	want = strings.TrimSpace(strings.TrimPrefix(want, "group/"))
+	lines := strings.Split(string(buf), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		s := strings.TrimSpace(lines[i])
+		if s == "" || !strings.HasPrefix(s, "{") {
+			continue
+		}
+		var rec map[string]any
+		if json.Unmarshal([]byte(s), &rec) != nil {
+			continue
+		}
+		if want != "" {
+			asked, _ := rec["model"].(string)
+			ref := asked
+			if g, ok := rec["group"].(map[string]any); ok {
+				if r, _ := g["ref"].(string); r != "" {
+					ref = r
+				}
+			}
+			if ref != "group/"+want && strings.TrimPrefix(asked, "group/") != want {
+				continue
+			}
+		}
+		return pageRouteCompact(rec)
+	}
+	return map[string]any{"none": true}
+}
+
+func pageRouteCompact(rec map[string]any) map[string]any {
+	out := map[string]any{
+		"asked":  rec["model"],
+		"served": rec["served"],
+		"agent":  rec["agent"],
+		"status": rec["status"],
+		"at":     rec["time"],
+	}
+	if g, ok := rec["group"].(map[string]any); ok {
+		out["group"] = map[string]any{
+			"id": g["id"], "ref": g["ref"], "name": g["name"],
+			"routing": g["routing"], "members": g["members"],
+		}
+	}
+	if o, ok := rec["order"].([]any); ok {
+		list := make([]map[string]any, 0, len(o))
+		for _, it := range o {
+			m, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			e := map[string]any{"provider": m["provider"], "model": m["model"]}
+			if v, ok := m["via"]; ok {
+				e["via"] = v
+			}
+			list = append(list, e)
+		}
+		out["order"] = list
+	}
+	if t, ok := rec["tries"].([]any); ok {
+		list := make([]map[string]any, 0, len(t))
+		for _, it := range t {
+			m, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			list = append(list, map[string]any{
+				"provider": m["id"], "model": m["model"], "status": m["status"],
+				"ms": m["ms"], "served": m["served"], "done": m["done"],
+			})
+		}
+		out["tries"] = list
+	}
+	return out
 }
