@@ -4610,6 +4610,32 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			budgetLet()
 		}
 	}()
+
+	// the never-stop loop rules (plugins/neverstop): whether the group runs
+	// under them, and the window its members' consecutive failures rotate them
+	// to the tail in — one per request, held across the whole walk
+	never := NeverRunning(LoopGroup{ID: g.ID, NeverStop: g.NeverStop})
+	var neverWin *FailWindow
+	// neverQueue is the walk as it began: a walk that ends in an error the
+	// client hasn't been given yet starts it over, after the policy's wait
+	neverQueue := slices.Clone(cands)
+	// the slices a walk may extend from the queue (strictLeft, briefLeft)
+	// are restored with it, so a restart walks the group as it began
+	neverStrict, neverBrief := slices.Clone(strictLeft), slices.Clone(briefLeft)
+	// neverNext is when each rotated member may be asked again: its own
+	// pace, so a queue of members that all fail fast doesn't hammer them
+	neverNext := map[string]time.Time{}
+	var neverW *neverWriter
+	if never {
+		neverWin = NewFailWindow()
+		// the walk's error is held back, not written: a failure the loop
+		// would give up on is only a round of the never-stop loop. A reply
+		// that started (its 200 and stream) passes straight through.
+		neverW = newNeverWriter(w)
+		w = neverW
+	}
+
+neverWalk:
 	for i := 0; i < len(cands); i++ {
 		if failedRow != nil {
 			failedRow()
@@ -4628,6 +4654,42 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			convoLeave = nil
 		}
 		c := cands[i]
+		// the never-stop loop rules (plugins/neverstop): whether the group
+		// runs under them, and the window its members' consecutive failures
+		// rotate them to the tail in — one per request, held across the walk
+		if never {
+			// a member rotated to the tail waits its own pace before it is
+			// asked again, however fast the rest fail: the free and the
+			// refused rotate with no wait of their own, and the gear paces
+			// them, so the loop never hammers a vendor
+			if until, ok := neverNext[c.restID()]; ok {
+				if d := time.Until(until); d > 0 {
+					select {
+					case <-time.After(d):
+					case <-r.Context().Done():
+						call.Status, call.Error = canceled(r.Context())
+						goto neverGone
+					}
+				}
+				delete(neverNext, c.restID())
+			}
+			// a member held until its allowance renews is passed over for
+			// now: the plugin's probe lifts the hold the moment it answers,
+			// and the queue goes on with the rest. Every member held is
+			// told as such, with when the first is back — the request waits
+			// for the allowance, it is not ended on a failure.
+			if until, why, held := neverHeld(c); held {
+				skipped = append(skipped, c.label()+": held until "+heldClock(until, time.Now())+" ("+why+")")
+				if i < len(cands)-1 {
+					continue
+				}
+				msg := fmt.Sprintf("every member of %s is held until its allowance renews (first back %s)", call.Model, heldClock(until, time.Now()))
+				call.Status, call.Error = http.StatusServiceUnavailable, msg
+				// the wait is the never-stop loop's, below: the request is
+				// not ended on an exhausted allowance
+				break
+			}
+		}
 		if q, ok := provider.Readdressed(c.p); ok {
 			// a Remote magpie saved at another address since the
 			// request read it is asked there, a retry of it too
@@ -5879,7 +5941,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				i--
 				continue
 			}
-			if hw.budgeted || isGroup && time.Since(walkBegan) >= groupBudget {
+			if hw.budgeted || isGroup && !never && time.Since(walkBegan) >= groupBudget {
 				// the group's time is spent: no further member is asked
 				// to start after the client has given up, and the error
 				// names the budget (#5113)
@@ -6598,7 +6660,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// after it, whose usage limit the agent would be told
 			cands, last = cands[:i+1], true
 		}
-		if wait, ok := passing(hw.code(), hw.header, hw.errBody(), again); ok && !protected && !last && !overTry && hw.failed() && spentAfter(cands[i+1:]) {
+		if wait, ok := passing(hw.code(), hw.header, hw.errBody(), again); ok && !protected && !never && !last && hw.failed() && spentAfter(cands[i+1:]) {
 			// the others left are out of their allowance (Discord, waroy: a
 			// Codex account run out, Grok busy a moment): this one is the
 			// last that may answer, and is tried again as the last is
@@ -6823,6 +6885,71 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 			break
 		}
+		if never {
+			// the never-stop rules decide here, instead of magpie's own:
+			// retry in place at the model's own pace, rotate to the tail of
+			// the queue, or hold until the allowance renews. Nothing rests
+			// and nothing gives up: the loop's only exit is the client
+			// going away. (loopolicy.go)
+			seat := c.restID()
+			if d, ok := neverDecide(c, hw, winOfAttempt(neverWin, seat), time.Now()); ok {
+				try.Fail = failureOf(c, hw.code(), hw.errBody())
+				switch d.Action {
+				case ActRetrySame:
+					// asked again in place, after the wait its own pace
+					// argues for; its vendor's Retry-After wins longer
+					try.Again = d.Wait.Milliseconds()
+					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+					skipped = append(skipped, c.label()+": "+call.Error+" (asked again in "+d.Wait.String()+")")
+					select {
+					case <-time.After(d.Wait):
+						i--
+						continue
+					case <-r.Context().Done():
+						call.Status, call.Error = canceled(r.Context())
+						try.Gone = true
+						s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+						goto neverGone
+					}
+				case ActRotateTail:
+					// to the tail of the queue: the next member is asked
+					// now, this one waits its turn — and starts its turn
+					// over so two consecutive failures rotate again
+					try.Again = d.Wait.Milliseconds()
+					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+					neverWin.Reset(seat)
+					// its own pace is when its next turn may ask it: a
+					// queue of fast failures would otherwise hammer it
+					pace := d.Wait
+					if pace <= 0 {
+						pace = neverRestartWait([]candidate{c}, time.Now())
+					}
+					neverNext[seat] = time.Now().Add(pace)
+					skipped = append(skipped, c.label()+": "+call.Error+" (queued at the tail)")
+					cs := slices.Clone(cands)
+					cands = append(slices.Delete(cs, i, i+1), c)
+					i--
+					continue
+				case ActHold:
+					// held until its allowance renews: the probe lifts it
+					try.Fail = failureOf(c, hw.code(), hw.errBody())
+					try.Rest = &Rest{Why: try.Fail, Status: call.Status, Until: d.Until, By: "neverstop"}
+					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+					skipped = append(skipped, c.label()+": "+call.Error+" (held until "+heldClock(d.Until, time.Now())+")")
+					neverWin.Reset(seat)
+					if len(cands) == 1 {
+						msg := fmt.Sprintf("every member held until its allowance renews (first back %s)", heldClock(d.Until, time.Now()))
+						call.Status, call.Error = http.StatusServiceUnavailable, msg
+						w.Header().Set("Retry-After", strconv.Itoa(int(time.Until(d.Until)/time.Second)+1))
+						failTo(w, kept, from, call.Status, call.Error)
+						goto neverGone
+					}
+					cands = slices.Delete(slices.Clone(cands), i, i+1)
+					i--
+					continue
+				}
+			}
+		}
 		if !last && hw.failed() {
 			if f := failure(hw.code(), hw.errBody()); other == nil && f != failQuota && f != failCredit {
 				other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
@@ -6861,7 +6988,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// (spentAfter) and the agent is told theirs
 		lastSpent := last && isGroup && len(busyNow) > 0 && !hw.passing && hw.failed() && !busyFor(c, hw.code(), hw.errBody()) &&
 			slices.Contains([]string{failQuota, failCredit}, failure(hw.code(), hw.errBody())) && !spentAfter([]candidate{c})
-		if _, same := passingFor(c, hw.code(), hw.header, hw.errBody(), again); last && patience > 0 && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !hw.refused && hw.failed() && (busyFor(c, hw.code(), hw.errBody()) && (!routedThere(hw.header) || len(busyNow) > 0) || lastSpent) &&
+		if _, same := passingFor(c, hw.code(), hw.header, hw.errBody(), again); last && patience > 0 && !protected && !never && !sameRefusal && !signInLost && !hw.turnedAway && !hw.refused && hw.failed() && (busyFor(c, hw.code(), hw.errBody()) && (!routedThere(hw.header) || len(busyNow) > 0) || lastSpent) &&
 			(isGroup || !codexReset(hw.code(), hw.errBody())) &&
 			(len(busyNow) > 0 || waitsOf(c.patience, patienceFallback) > 0 && (!same || overTry)) {
 			// every member has failed, each in a way that passes — busy,
@@ -7179,6 +7306,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				}
 			}
 		} else if call.Status < 400 {
+			if never {
+				if pol := LoopPolicyFor(); pol != nil && pol.NoteSuccess != nil {
+					pol.NoteSuccess(c.restID(), try.TTFT)
+				}
+			}
 			servedCandidate(c, call.Usage.Input+call.Usage.Output+call.Usage.CacheRead+call.Usage.CacheWrite)
 			// a thinking reply that went on to an answer is one more in the
 			// row that trusts the member's reasoning as it comes
@@ -7255,6 +7387,39 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		try.Passed = pass && !last && try.Fail != ""
 		s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 		break
+	}
+neverGone:
+	if never && neverW != nil && r.Context().Err() == nil && call.Status >= 400 && !kept.sent {
+		// a walk that ended in an error the agent hasn't been given is a
+		// round of the never-stop loop, not the end of the request: wait
+		// the policy's pace (or the first hold due) and walk again. The
+		// only exit is the agent going away (r.Context).
+		neverW.reset()
+		w.Header().Del("Retry-After")
+		w.Header().Del("X-Should-Retry")
+		wait := neverRestartWait(neverQueue, time.Now())
+		select {
+		case <-time.After(wait):
+			// the walk starts over as it began: the queue and the members
+			// held beside it, and the per-request budgets that would else
+			// end the second walk early
+			cands, strictLeft, briefLeft = slices.Clone(neverQueue), slices.Clone(neverStrict), slices.Clone(neverBrief)
+			skipped = nil
+			again, refusals, planAgain, repicked = 0, 0, 0, 0
+			busyNow, rounds, waitFrom = nil, 0, time.Time{}
+			keptAsked, cuts = false, 0
+			lastCutDone, freshNext = false, false
+			plainFor, roomFor, roomCap, voidFor = "", "", 0, ""
+			overAsked, creditsAsked, emptied = map[string]int{}, map[string]bool{}, map[string]map[string]bool{}
+			regionAsked, unreachedAsked, unservedBy = map[string]int{}, map[string]int{}, map[string]bool{}
+			gaveWay = map[string]bool{}
+			other, resort, forbade = nil, nil, nil
+			autoReset = resetFirst != nil
+			call.Status, call.Error, call.Usage.ErrType = 0, "", ""
+			goto neverWalk
+		case <-r.Context().Done():
+			call.Status, call.Error = canceled(r.Context())
+		}
 	}
 	if len(skipped) > 0 {
 		call.Fallback = strings.Join(skipped, "; ")

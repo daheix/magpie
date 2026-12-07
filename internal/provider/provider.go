@@ -334,6 +334,14 @@ type Provider struct {
 	// weighs it at nothing). Prices and the costs Usage counts stay as
 	// listed: it says what to spend first, not what a call cost.
 	CountFree bool `json:"countFree,omitempty"`
+	// AlwaysFree is the "永久免费" mark: the provider serves forever with
+	// no allowance to run out of (NVIDIA NIM's free tier, kado). Routing
+	// never rests one of its models for a 429 and never holds it for an
+	// allowance: a failure rotates the member to the tail and the queue
+	// goes on. The user sets it (magpie provider set <id> alwaysfree=on,
+	// or a plugin's detection marks it) and plugins/neverstop's detector
+	// proposes it after a long clean run.
+	AlwaysFree bool `json:"alwaysFree,omitempty"`
 	// Billing is the user's word on how the provider bills: BillingPlan
 	// or BillingPAYG (EV_John_Liu on X); "" has magpie read it
 	// (BillingKind). It only marks the provider on Providers and Routing.

@@ -64,6 +64,10 @@ const providerUsage = `usage:
                                           first; drain: one until it is used up, then the next, never back to an earlier
                                           one; pace-drain: the one with the most left per hour until it renews, kept
                                           until it is used up, then picked again);
+                                          alwaysfree=yes marks a vendor that serves forever with no allowance
+                                          to run out of (NVIDIA NIM's free tier, kado): the neverstop plugin
+                                          rotates its failed models and never holds one for an allowance;
+                                          alwaysfree=no, the default
                                           prompt=as-written sends Antigravity the system prompt exactly as written;
                                           prompt=default, the default, rewords the lines Google answers with a
                                           false 429 (Codex's, Claude Code's, Hermes' old persona, oh-my-pi's)
@@ -1180,6 +1184,9 @@ func showProviderAsking(p provider.Provider, ask bool) error {
 	if p.CountFree {
 		kv("free", "yes"+muted.Render("  counted free by Free first and Cheapest routing; prices and Usage's costs stay as listed"))
 	}
+	if p.AlwaysFree {
+		kv("alwaysfree", "yes"+muted.Render("  serves forever with no allowance to run out of: the neverstop plugin rotates it on failure and never holds it"))
+	}
 	if p.NativeCompaction {
 		kv("compaction", "native"+muted.Render("  Codex's own, sealed by the key or account that answers it"))
 	}
@@ -1731,6 +1738,19 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 				p.CountFree = false
 			default:
 				return fmt.Errorf("free=yes|no, not %q", v)
+			}
+		case "always-free", "alwaysfree":
+			// yes: the provider serves forever with no allowance to run
+			// out of (NVIDIA NIM's free tier, kado). The neverstop
+			// plugin rotates its failed models to the tail at once and
+			// never holds one for an allowance (provider.AlwaysFree)
+			switch strings.ToLower(v) {
+			case "yes", "on":
+				p.AlwaysFree = true
+			case "no", "off":
+				p.AlwaysFree = false
+			default:
+				return fmt.Errorf("alwaysfree=yes|no, not %q", v)
 			}
 		case "billing":
 			// plan or payg: how the provider bills, by the user's word,

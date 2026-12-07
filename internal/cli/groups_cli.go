@@ -54,6 +54,10 @@ const groupUsage = `usage:
                                           review=<model> (the member that checks the others' final answers before
                                           the agent has them, and answers again one it finds wrong; those answers
                                           don't stream; none turns it off),
+                                          neverstop=yes (the neverstop plugin's loop rules for this group: a
+                                          failed member is retried in place, rotated to the tail, or held until
+                                          its allowance renews; the request ends only when the agent goes away;
+                                          neverstop=no, the default),
                                           fast=<m1>[,m2…] (the models sent in their vendor's fast mode; empty for none),
                                           ultra=<m1>[,m2…] (those of them sent in the faster Ultrafast mode of a ChatGPT
                                           account that offers it, priority otherwise; each is made fast too; empty for none),
@@ -709,8 +713,21 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 			default:
 				g.Review, err = pickMember(g.Members, v)
 			}
+		case "neverstop", "never-stop", "never":
+			// on: the group's failures never end the request (the
+			// neverstop plugin's rules): a failed member is retried in
+			// place, rotated to the tail, or held until its allowance
+			// renews, and the only exit is the agent going away
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "yes", "on", "true", "1":
+				g.NeverStop = true
+			case "no", "off", "false", "0", "":
+				g.NeverStop = false
+			default:
+				return fmt.Errorf("neverstop=yes|no, not %q", v)
+			}
 		default:
-			return fmt.Errorf("unknown field %q (fields: name, note, models, models+, models-, routing, pick, review, stays, context, levels, family, effort, classifier, intent-sure, classify-prompt, classify-image, fast, ultra, speed, standard, weight, listed; magpie group help)", k)
+			return fmt.Errorf("unknown field %q (fields: name, note, models, models+, models-, routing, pick, review, stays, context, levels, family, effort, classifier, intent-sure, classify-prompt, classify-image, fast, ultra, speed, standard, weight, listed, neverstop; magpie group help)", k)
 		}
 		if err != nil {
 			return err
@@ -1417,6 +1434,9 @@ func showGroup(g provider.Group) error {
 	}
 	if g.Review != "" {
 		kv("review", g.Review+muted.Render("  checks the others' final answers; review=none turns it off"))
+	}
+	if g.NeverStop {
+		kv("neverstop", "yes"+muted.Render("  failures never end the request: retried, rotated or held until its allowance renews"))
 	}
 	if g.Unlists {
 		kv("listed", "no"+muted.Render("  its models are offered through the group alone; listed=yes lists them too"))

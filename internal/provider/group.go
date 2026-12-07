@@ -273,6 +273,12 @@ type Group struct {
 	// order, with their rules, but sent nothing until switched on again,
 	// so trying a group without one doesn't mean taking it out.
 	Off []string `json:"off,omitempty"`
+	// NeverStop runs the group under the never-stop loop rules (the
+	// plugins/neverstop policy): a failed member rotates to the tail or
+	// is retried in place at its model's own pace, an exhausted
+	// allowance is held until it renews, and the loop's only exit is the
+	// client going away. Off is magpie's own rules.
+	NeverStop bool `json:"neverStop,omitempty"`
 	// Pick is the member a Manual group sends every request to, as the
 	// user picked it on the group's card; "" is its first. It is kept
 	// while the group routes otherwise, for when it is manual again.
